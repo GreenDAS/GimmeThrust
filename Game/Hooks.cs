@@ -3,6 +3,7 @@
 // something, only that feature is switched off (with a line in the log) instead of crashing.
 using Keen.Game2.Client.UI.TerminalScreen.ControlPanel;
 using Keen.VRage.DCS.Scenes;
+using GreensUtil;
 using SE2Core;
 
 namespace GimmeThrust.Game;
@@ -47,7 +48,7 @@ internal static class Hooks
     public static void Tick() => Terminal.Run(() =>
     {
         // No client session means no world is loaded: forget any selection.
-        var client = Sessions.Client;
+        var client = Greens.Client;   // greensutil keeps the current client session
         if (client == null)
             ThrustGame.Reset();
         else

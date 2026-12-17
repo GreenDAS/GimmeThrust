@@ -1,19 +1,14 @@
 using System.Reflection;
 using Avalonia.Threading;
 using Keen.Game2.Client.UI.TerminalScreen.ControlPanel;
-using Keen.Game2.Simulation.GameSystems.Movement;
-using Keen.Game2.Simulation.GameSystems.RangedAffectGenerators.Atmosphere;
-using Keen.Game2.Simulation.WorldObjects.CubeBlocks;
 using Keen.Game2.Simulation.WorldObjects.CubeBlocks.Movement;
-using Keen.Game2.Simulation.WorldObjects.CubeGrids.Movement;
-using Keen.Game2.Simulation.WorldObjects.Movement;
 using Keen.VRage.DCS.Components;
 using Keen.VRage.DCS.Scenes;
-using Keen.VRage.Library.Definitions;
-using Keen.VRage.Library.Utils;
 using Keen.VRage.Multiplayer.SecureIds;
-using Keen.VRage.Water;
+using GreensUtil;
 using SE2Core;
+using GGrid = GreensUtil.Grid;
+using GThruster = GreensUtil.Thruster;
 
 namespace GimmeThrust.Game;
 
@@ -26,6 +21,8 @@ namespace GimmeThrust.Game;
 /// - Server thread (Scene.Tick postfix, single player): what each thruster can give right now
 ///   (power/fuel, on/off, thrust-class efficiency at the grid's air density / water), re-read
 ///   about once a second while the selection is shown, then posted back to the UI thread.
+///   greensutil does the finding and reading: TerminalIds (terminal id -> block), Thruster (thrust,
+///   working, efficiency) and Grid (air density, water), with Lookup's 5-try id rule.
 ///
 /// The two threads share one "Request" (the current selection) through the Gate lock:
 ///   UI thread      writes a new Request whenever the player changes the selection.
@@ -38,6 +35,9 @@ internal static class ThrustGame
     public static FieldInfo? InspectedBlocksField;
     public static FieldInfo? TerminalScreenField;   // optional: SessionInGameUISessionComponent._terminalScreen
 
+    // This plugin's log as a greensutil PluginLog (the same file SE2Core's Log writes to), for Lookup.
+    private static PluginLog PLog => PluginLog.For("GimmeThrust");
+
     /// <summary>Everything about one Control Panel selection that both threads need.</summary>
     private sealed class Request
     {
@@ -49,7 +49,10 @@ internal static class ThrustGame
         public BlockDetailsInfo? Shown;                 // what we last put on the VM
         public string? LastText;
         public DateTime Created = DateTime.UtcNow;
-        public Entity?[]? Entities;                     // server thread only: resolved once
+        // Server thread only: one id lookup per selected thruster (retried once a second, up to 5
+        // times, every failure logged; greensutil's Lookup), and the grids they sit on.
+        public Lookup<GThruster>[]? Finds;
+        public Dictionary<Entity, GGrid?>? Grids;
     }
 
     private static readonly object Gate = new();
@@ -140,8 +143,8 @@ internal static class ThrustGame
     public static void OnSceneTick(Scene scene)
     {
         // Only the in-process server (single player, or hosting) has the live thruster state.
-        // As a multiplayer guest Sessions.Server is null and nothing happens here.
-        var server = Sessions.Server;
+        // As a multiplayer guest Greens.Server is null and nothing happens here.
+        var server = Greens.Server;
         if (server == null || !ReferenceEquals(scene, server.Scene))
             return;
 
@@ -163,42 +166,42 @@ internal static class ThrustGame
             return;
         }
 
-        if (req.Entities == null)
+        if (req.Finds == null)
         {
-            // Turn the UI's entity ids into the server's actual block entities.
-            // Resolve once per selection: TryGetEntity with a null context scans every tracked entity.
-            ISecureEntityIds? secure = null;
-            foreach (var c in server.SessionComponents.Components)
-                if (c is ISecureEntityIds s) { secure = s; break; }
-            if (secure == null)
-                return;
-            req.Entities = new Entity?[req.Ids.Count];
+            // One lookup per selected thruster: the UI's terminal id -> the server's block entity.
+            // Each is tried on this tick and, while it fails, once a second after (up to 5 tries).
+            req.Finds = new Lookup<GThruster>[req.Ids.Count];
             for (int i = 0; i < req.Ids.Count; i++)
-                req.Entities[i] = secure.TryGetEntity(req.Ids[i], null);
-            int missing = req.Entities.Count(e => e == null);
-            if (missing > 0)
-                Log.Write($"{missing} of {req.Ids.Count} selected thruster(s) not found on the server; showing rated thrust only for those.");
+                req.Finds[i] = new Lookup<GThruster>($"selected thruster {i + 1} of {req.Ids.Count}", PLog);
+            req.Grids = new Dictionary<Entity, GGrid?>();
         }
 
-        // The game's table of thrust classes (ion, atmospheric, hydrogen...) with their efficiency curves.
-        var cfg = Singleton<DefinitionManager>.Instance.GetConfiguration<ThrustClassesConfiguration>();
         // Read every selected thruster's live state.
         var readings = new List<ThrusterReading>(req.Ids.Count);
         for (int i = 0; i < req.Ids.Count; i++)
         {
             var r = req.Rated[i];
-            var entity = req.Entities[i];
-            if (entity == null)
+            var id = req.Ids[i];
+            var find = req.Finds[i];
+            var thruster = find.Try(() => FindThruster(server, id));
+            if (thruster == null)
             {
-                readings.Add(r);   // AvailableN stays null -> only rated shown
+                readings.Add(r);   // not found (yet): AvailableN stays null -> only rated shown
                 continue;
             }
-            try { readings.Add(Read(entity, r, cfg)); }
+            try
+            {
+                if (!thruster.IsLoaded)
+                    throw new InvalidOperationException("the block is no longer loaded");
+                thruster.Refresh();
+                readings.Add(Read(thruster, r, GridOf(req, thruster)));
+            }
             catch (Exception ex)
             {
-                // Block removed or grid closed since the selection: stop reading it.
-                Log.Write($"Thruster read failed, dropping it: {ex.GetType().Name}: {ex.Message}");
-                req.Entities[i] = null;
+                // Block removed or grid closed since the selection: look it up again from scratch
+                // (the lookup logs each failed try and gives up after 5).
+                Log.Write($"Selected thruster {i + 1} of {req.Ids.Count} couldn't be read ({ex.GetType().Name}: {ex.Message}); looking it up again.");
+                find.Reset();
                 readings.Add(r);
             }
         }
@@ -227,48 +230,50 @@ internal static class ThrustGame
         }));
     }
 
+    /// <summary>Server thread: one id lookup try for a selected thruster (terminal id -> block -> thruster).</summary>
+    private static (GThruster? Found, string Why) FindThruster(Keen.VRage.Core.Game.Systems.Session server, EntityId id)
+    {
+        var entity = TerminalIds.ToEntity(server, id, out var why);
+        if (entity == null)
+            return (null, why);
+        var thruster = GThruster.FromEntity(entity, out why);
+        return (thruster, why);
+    }
+
+    /// <summary>Server thread: the greensutil Grid a thruster sits on, made once per grid per selection
+    /// (making a Grid reads all its blocks). Null if the thruster isn't on a grid.</summary>
+    private static GGrid? GridOf(Request req, GThruster thruster)
+    {
+        var gridEntity = thruster.GridEntity;
+        if (gridEntity == null)
+            return null;
+        if (!req.Grids!.TryGetValue(gridEntity, out var grid))
+        {
+            grid = GGrid.FromEntity(gridEntity, out var why);
+            if (grid == null)
+                Log.Write($"Couldn't read the grid of a selected thruster ({why}); counting it as in space and dry.");
+            req.Grids[gridEntity] = grid;
+        }
+        return grid;
+    }
+
     /// <summary>
     /// Server thread. Fills in one thruster's live values:
-    ///   available = (block on ? current max thrust : 0) x efficiency of its thrust class here.
-    /// "Current max thrust" is already 0 when the block has no power or fuel.
+    ///   available = (working ? current max thrust : 0) x efficiency of its thrust class here.
+    /// "Current max thrust" is already 0 when the block has no power or fuel. Air density and water
+    /// depth come from the thruster's grid; they decide the efficiency.
     /// </summary>
-    private static ThrusterReading Read(Entity entity, ThrusterReading r, ThrustClassesConfiguration cfg)
+    internal static ThrusterReading Read(GThruster thruster, ThrusterReading r, GGrid? grid)
     {
-        // Find the thruster and block components on the entity. "is" also matches subclasses
-        // (an exact-type lookup would miss them).
-        ThrusterComponent? thruster = null;
-        CubeBlockComponent? block = null;
-        foreach (var c in entity.Components)
-        {
-            if (c is ThrusterComponent t) thruster = t;
-            else if (c is CubeBlockComponent b) block = b;
-        }
-        if (thruster == null)
-            return r;
-
-        var def = thruster.Definition;
-        r.RatedN = def.ThrustPower;
-        r.ThrustClass = def.ThrustClass.ToString() ?? "";
-        r.Enabled = !entity.Data.Has<DisabledTag>();
-
-        float maxNow = def.ThrustPower;
-        if (entity.Data.TryGet<ThrustData>(out var td))
-            maxNow = td.MaxThrustPower;   // 0 when its power/fuel buffer isn't supplied
-        r.Powered = maxNow > 0f || def.ThrustPower <= 0f;
-
-        // Air density and water submersion where the grid is now; they decide the efficiency.
-        float density = 0f, water = 0f;
-        var grid = block?.Grid?.Entity;
-        if (grid != null)
-        {
-            if (grid.Data.TryGet<AirData>(out var air)) density = air.Density;
-            if (grid.Data.TryGet<WaterSubmersionData>(out var sub)) water = sub.Submersion;
-        }
-        // Ask the game's own formula, so we match what the ship actually gets.
-        r.Efficiency = cfg.ThrustClasses.TryGetValue(def.ThrustClass, out var cls)
-            ? GridMovementCollectorComponent.GetThrustEfficiency(in cls, density, water)
-            : 1f;
-        r.AvailableN = r.Enabled ? maxNow * r.Efficiency : 0f;
+        r.RatedN = thruster.RatedN;
+        r.ThrustClass = thruster.ThrustClass;
+        r.Enabled = thruster.Working;
+        r.Powered = thruster.Powered;
+        float density = grid?.AirDensity ?? 0f;
+        float water = grid?.WaterSubmersion ?? 0f;
+        // The game's own formula, so we match what the ship actually gets.
+        r.Efficiency = thruster.Efficiency(density, water);
+        r.AvailableN = thruster.AvailableN(density, water);
         return r;
     }
 

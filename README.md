@@ -9,7 +9,12 @@ Engineers 2 with the same access to your PC as any program you start, and it is 
 checked by anyone. Only run it if you trust where you got it from, and back up any
 save you care about first.
 
+**Playtests:** plugins should ideally not be used in Keen's playtests, because they can interfere
+with the data Keen collects there. If you use them in a playtest anyway, that is at your own discretion.
+
 ## Download and install (no building needed)
+
+**Needs greensutil:** this plugin requires `GreensUtil.dll` (greensutil, GreenDAS's shared helper plugin). GreensUtil is a **separate plugin and is not in this zip**: download it from **[GreensUtil releases](https://github.com/GreenDAS/GreensUtil/releases/latest)** and put `GreensUtil.dll` **first** in `-plugins:`, ahead of this plugin.
 
 You only need the plugin zip below. The source code is separate: get it from the green **Code**
 button if you want it (see [Build it yourself](#build-it-yourself)).
@@ -18,15 +23,19 @@ button if you want it (see [Build it yourself](#build-it-yourself)).
    (It's also on this repo's [Releases](https://github.com/GreenDAS/GimmeThrust/releases) page, on the right.)
 2. Unzip it anywhere. Keep `GimmeThrust.dll` and `0Harmony.dll` together in the same folder;
    the plugin needs Harmony next to it.
-3. Double-click `launch.cmd`. It finds Space Engineers 2 through Steam and starts it with the plugin.
+   Download greensutil separately from [GreensUtil releases](https://github.com/GreenDAS/GreensUtil/releases/latest) (once, for all GreenDAS
+   plugins) and unzip it next to these files, or into a `GreensUtil` folder beside this plugin's folder.
+3. Double-click `launch.cmd`. It finds Space Engineers 2 through Steam and starts it with greensutil and the plugin.
    If it can't find Steam, run `.\find-game.ps1 -SteamDir "<folder containing steam.exe>"` once in PowerShell.
 4. Load a world, open the terminal (K) on a ship, go to the Control Panel and select a thruster. Its max thrust shows under the block description.
 
 Prefer starting from Steam? In your Steam library, right-click Space Engineers 2, choose
-**Properties**, and in **Launch Options** add the full path to the DLL:
-`-plugins:"C:\full\path\to\GimmeThrust.dll"`
+**Properties**, and in **Launch Options** add the full paths to the DLLs, with **GreensUtil.dll first**:
+`-plugins:"C:\full\path\to\GreensUtil.dll;C:\full\path\to\GimmeThrust.dll"`
 
 To run several plugins at once, list every DLL inside one `-plugins:"..."`, separated by semicolons.
+The game loads plugins left to right, so greensutil has to come before every plugin that uses it.
+If you already run another GreenDAS plugin, list GreensUtil.dll only once, at the start.
 
 ## What it does
 
@@ -63,7 +72,11 @@ You only need this if you want to change the code: the plugin zip above already 
    none are included in this repo.
 2. Install the [.NET SDK](https://dotnet.microsoft.com/download), version 9 or newer
    (the game runs on .NET 9).
-3. Download this repo (green **Code** button, then **Download ZIP**, or `git clone`), open
+3. Get `GreensUtil.dll` from the [GreensUtil releases](https://github.com/GreenDAS/GreensUtil/releases/latest). The build looks for it at
+   `..\Multiplayer\GreensUtil\bin\Deploy\GreensUtil.dll`; anywhere else, add
+   `-p:GreensUtilDll=C:\full\path\to\GreensUtil.dll` to the build command. It is only referenced, never
+   copied into the output.
+4. Download this repo (green **Code** button, then **Download ZIP**, or `git clone`), open
    PowerShell in its folder and run:
 
    ```powershell
